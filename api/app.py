@@ -28,6 +28,23 @@ FEEDBACK_PATH = REPORT_DIR / "prediction_feedback.jsonl"
 
 app = Flask(__name__, static_folder=str(DIST), static_url_path="")
 CORS(app)
+
+# Priyanshu Joshi: downloadable CSV export for saved student predictions.
+try:
+    from .student_export import register_student_export
+except ImportError:  # Supports running this file directly: python api/app.py
+    from student_export import register_student_export
+register_student_export(app, REPORT_DIR)
+
+# Priyanshu Joshi: model metrics summary (19 Nov 2026) and risk watchlist (26 Nov 2026).
+try:
+    from .model_info import register_model_info
+    from .watchlist_route import register_watchlist
+except ImportError:  # Supports running this file directly: python api/app.py
+    from model_info import register_model_info
+    from watchlist_route import register_watchlist
+register_model_info(app, REPORT_DIR)
+register_watchlist(app, REPORT_DIR)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("student_prediction_api")
 
@@ -204,6 +221,52 @@ def save_prediction_feedback():
         return jsonify({"error": "Feedback could not be saved right now."}), 500
 
     return jsonify({"saved": True, "message": "Feedback received."}), 201
+
+
+
+
+@app.get("/feedback/summary")
+def feedback_summary():
+    """Return aggregate prediction-feedback statistics without exposing comments."""
+    totals = {
+        "total": 0, "useful": 0, "not_useful": 0,
+        "by_prediction_type": {
+            "grade": {"total": 0, "useful": 0, "not_useful": 0},
+            "outcome": {"total": 0, "useful": 0, "not_useful": 0},
+        },
+    }
+    if not FEEDBACK_PATH.exists():
+        return jsonify({**totals, "useful_rate": None,
+                        "message": "No feedback has been submitted yet."}), 200
+    try:
+        with FEEDBACK_PATH.open("r", encoding="utf-8") as feedback_file:
+            for line_number, line in enumerate(feedback_file, start=1):
+                if not line.strip():
+                    continue
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError:
+                    logger.warning("Skipping malformed feedback line %s", line_number)
+                    continue
+                if not isinstance(item, dict):
+                    continue
+                # The save endpoint stores the field as "feedback".
+                rating = str(item.get("feedback", item.get("rating", ""))).strip().lower()
+                prediction_type = str(item.get("prediction_type", "")).strip().lower()
+                if rating not in ("useful", "not_useful"):
+                    continue
+                if prediction_type not in totals["by_prediction_type"]:
+                    continue
+                totals["total"] += 1
+                totals[rating] += 1
+                bucket = totals["by_prediction_type"][prediction_type]
+                bucket["total"] += 1
+                bucket[rating] += 1
+        totals["useful_rate"] = round(totals["useful"] / totals["total"], 4) if totals["total"] else None
+        return jsonify(totals), 200
+    except OSError:
+        logger.exception("Could not read feedback summary")
+        return jsonify({"error": "Unable to read feedback summary"}), 500
 
 
 @app.get("/dashboard/summary")
